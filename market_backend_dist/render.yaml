@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: dk-market-data
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python market_backend.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: DK_BIND
+        value: 0.0.0.0
