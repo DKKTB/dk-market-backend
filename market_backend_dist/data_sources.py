@@ -2,7 +2,7 @@
 import extra_data, market_expansion, market_history, os, hashlib, onchain_warehouse as ow
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
-import csv, io, json, math, statistics, threading, time, urllib.request, urllib.parse, sys
+import csv, io, json, math, statistics, threading, time, urllib.request, urllib.parse, sys, gzip
 from pathlib import Path
 from datetime import datetime, timezone
 from collections import deque
@@ -27,9 +27,15 @@ def download(url):
             daily=('community-api.coinmetrics.io/v4/timeseries/asset-metrics?' in url or
                    ('www.bitstamp.net/api/v2/ohlc/' in url and 'step=86400' in url and 'end=' not in url))
             if old and time.monotonic()-old[0]<ttl and (not daily or old[2]==day):return old[1]
-            req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0 (DK personal data client)','Accept':'text/csv,application/json,*/*'})
+            req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0 (DK personal data client)','Accept':'text/csv,application/json,*/*','Accept-Encoding':'gzip'})
             with urllib.request.urlopen(req,timeout=10) as response:
                 data=response.read(15_000_001)
+                encoding=getattr(response,'headers',{}).get('Content-Encoding','').strip().lower()
+            if len(data)>15_000_000:raise ValueError('Source response exceeds limit')
+            if encoding=='gzip':
+                # Bound decompressed bytes as well as transport bytes. Do not change provider payloads.
+                with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:data=stream.read(15_000_001)
+            elif encoding not in ('','identity'):raise ValueError('Unsupported source content encoding')
             if len(data)>15_000_000:raise ValueError('Source response exceeds limit')
             result=data.decode('utf-8-sig')
             if result.lstrip().startswith('<'):raise ValueError('Source returned HTML instead of data')

@@ -274,7 +274,8 @@
     "code": "CapMrktCurUSD",
     "asset": "btc",
     "group": "Valuation",
-    "pineDaily": true
+    "pineDaily": true,
+    "unit": "USD"
   },
   "BTC_SUPPLY": {
     "name": "BTC circulating supply",
@@ -285,7 +286,8 @@
     "code": "SplyCur",
     "asset": "btc",
     "group": "Network",
-    "pineDaily": true
+    "pineDaily": true,
+    "unit": "BTC"
   },
   "BTC_MVRV": {
     "name": "BTC MVRV ratio",
@@ -296,7 +298,8 @@
     "code": "CapMVRVCur",
     "asset": "btc",
     "group": "Valuation",
-    "pineDaily": true
+    "pineDaily": true,
+    "unit": "ratio"
   },
   "BTC_HASHRATE": {
     "name": "BTC mean hash rate (provider units)",
@@ -318,7 +321,8 @@
     "code": "IssTotNtv",
     "asset": "btc",
     "group": "Network",
-    "pineDaily": true
+    "pineDaily": true,
+    "unit": "BTC/day"
   },
   "BTC_ISSUANCE_USD": {
     "name": "BTC issuance USD",
@@ -329,7 +333,8 @@
     "code": "IssTotUSD",
     "asset": "btc",
     "group": "Network",
-    "pineDaily": true
+    "pineDaily": true,
+    "unit": "USD/day"
   },
   "BTC_TOTALVOLUME": {
     "name": "BTC reported spot volume USD (not Glassnode equivalent)",
@@ -340,7 +345,8 @@
     "code": "volume_reported_spot_usd_1d",
     "asset": "btc",
     "group": "Network",
-    "pineDaily": true
+    "pineDaily": true,
+    "unit": "USD/day"
   },
   "BTC_MARKETCAPREAL": {
     "name": "Realized cap proxy: market cap / MVRV",
@@ -351,7 +357,8 @@
     "code": "BTC_MARKETCAPREAL",
     "asset": "btc",
     "group": "Valuation",
-    "pineDaily": true
+    "pineDaily": true,
+    "unit": "USD"
   },
   "BTC_REALIZEDPRICE": {
     "name": "Realized price proxy",
@@ -362,7 +369,8 @@
     "code": "BTC_REALIZEDPRICE",
     "asset": "btc",
     "group": "Valuation",
-    "pineDaily": true
+    "pineDaily": true,
+    "unit": "USD/BTC"
   },
   "BTC_NUPL": {
     "name": "NUPL proxy (ratio, not percent)",
@@ -373,7 +381,8 @@
     "code": "BTC_NUPL",
     "asset": "btc",
     "group": "Valuation",
-    "pineDaily": true
+    "pineDaily": true,
+    "unit": "ratio"
   },
   "BTC_MVRVZ": {
     "name": "MVRV Z proxy (expanding population SD)",
@@ -384,7 +393,8 @@
     "code": "BTC_MVRVZ",
     "asset": "btc",
     "group": "Valuation",
-    "pineDaily": true
+    "pineDaily": true,
+    "unit": "z-score"
   },
   "BTC_PUELL": {
     "name": "Puell Multiple (issuance USD / 365-day mean)",
@@ -395,7 +405,8 @@
     "code": "BTC_PUELL",
     "asset": "btc",
     "group": "Network",
-    "pineDaily": true
+    "pineDaily": true,
+    "unit": "ratio"
   },
   "DXY": {
     "name": "US Dollar Index",
@@ -3854,5 +3865,125 @@
     "code": "CUSTOM_SERIES",
     "unit": "user units",
     "requires": "custom_data/CUSTOM_SERIES.csv (date,value)"
+  },
+  "BTC_UNREALIZED_NET_USD": {
+    "name": "BTC net unrealized value (market cap minus realized cap proxy)",
+    "category": "On-chain",
+    "provider": "DK calculated",
+    "frequency": "1d",
+    "kind": "scalar",
+    "code": "BTC_UNREALIZED_NET_USD",
+    "asset": "btc",
+    "group": "Valuation",
+    "unit": "USD",
+    "pineDaily": true,
+    "formula": "BTC_MARKETCAP - BTC_MARKETCAPREAL",
+    "sourceLicense": "Coin Metrics CC BY-NC 4.0; derived values",
+    "verification": "fixture-tested; live source not verified"
+  },
+  "BTC_NUPL_PCT": {
+    "name": "BTC NUPL proxy percent",
+    "category": "On-chain",
+    "provider": "DK calculated",
+    "frequency": "1d",
+    "kind": "scalar",
+    "code": "BTC_NUPL_PCT",
+    "asset": "btc",
+    "group": "Valuation",
+    "unit": "%",
+    "pineDaily": true,
+    "formula": "100 × BTC_NUPL",
+    "sourceLicense": "Coin Metrics CC BY-NC 4.0; derived values",
+    "verification": "fixture-tested; live source not verified"
+  },
+  "BTC_REALIZEDCAP_PCT": {
+    "name": "BTC realized cap proxy / market cap",
+    "category": "On-chain",
+    "provider": "DK calculated",
+    "frequency": "1d",
+    "kind": "scalar",
+    "code": "BTC_REALIZEDCAP_PCT",
+    "asset": "btc",
+    "group": "Valuation",
+    "unit": "%",
+    "pineDaily": true,
+    "formula": "100 × BTC_MARKETCAPREAL / BTC_MARKETCAP",
+    "sourceLicense": "Coin Metrics CC BY-NC 4.0; derived values",
+    "verification": "fixture-tested; live source not verified"
+  },
+  "BTC_PRICE_REALIZED_PREMIUM_PCT": {
+    "name": "BTC reference price premium to realized price proxy",
+    "category": "On-chain",
+    "provider": "DK calculated",
+    "frequency": "1d",
+    "kind": "scalar",
+    "code": "BTC_PRICE_REALIZED_PREMIUM_PCT",
+    "asset": "btc",
+    "group": "Valuation",
+    "unit": "%",
+    "pineDaily": true,
+    "formula": "100 × (BTC_PRICE / BTC_REALIZEDPRICE - 1)",
+    "sourceLicense": "Coin Metrics CC BY-NC 4.0; derived values",
+    "verification": "fixture-tested; live source not verified"
+  },
+  "BTC_AVG_FEE_USD": {
+    "name": "BTC mean transaction fee USD",
+    "category": "On-chain",
+    "provider": "DK calculated",
+    "frequency": "1d",
+    "kind": "scalar",
+    "code": "BTC_AVG_FEE_USD",
+    "asset": "btc",
+    "group": "Network",
+    "unit": "USD/transaction",
+    "pineDaily": true,
+    "formula": "BTC_FEES_USD / BTC_TXCOUNT",
+    "sourceLicense": "Coin Metrics CC BY-NC 4.0; derived values",
+    "verification": "fixture-tested; live source not verified"
+  },
+  "BTC_TX_PER_BLOCK": {
+    "name": "BTC transactions per block",
+    "category": "On-chain",
+    "provider": "DK calculated",
+    "frequency": "1d",
+    "kind": "scalar",
+    "code": "BTC_TX_PER_BLOCK",
+    "asset": "btc",
+    "group": "Network",
+    "unit": "transactions/block",
+    "pineDaily": true,
+    "formula": "BTC_TXCOUNT / BTC_BLOCKCOUNT",
+    "sourceLicense": "Coin Metrics CC BY-NC 4.0; derived values",
+    "verification": "fixture-tested; live source not verified"
+  },
+  "BTC_ISSUANCE_PER_BLOCK": {
+    "name": "BTC issuance per block",
+    "category": "On-chain",
+    "provider": "DK calculated",
+    "frequency": "1d",
+    "kind": "scalar",
+    "code": "BTC_ISSUANCE_PER_BLOCK",
+    "asset": "btc",
+    "group": "Mining",
+    "unit": "BTC/block",
+    "pineDaily": true,
+    "formula": "BTC_ISSUANCE / BTC_BLOCKCOUNT",
+    "sourceLicense": "Coin Metrics CC BY-NC 4.0; derived values",
+    "verification": "fixture-tested; live source not verified"
+  },
+  "BTC_ISSUANCE_FEE_RATIO": {
+    "name": "BTC issuance USD / transaction fees USD",
+    "category": "On-chain",
+    "provider": "DK calculated",
+    "frequency": "1d",
+    "kind": "scalar",
+    "code": "BTC_ISSUANCE_FEE_RATIO",
+    "asset": "btc",
+    "group": "Mining",
+    "unit": "ratio",
+    "pineDaily": true,
+    "formula": "BTC_ISSUANCE_USD / BTC_FEES_USD",
+    "sourceLicense": "Coin Metrics CC BY-NC 4.0; derived values",
+    "verification": "fixture-tested; live source not verified"
   }
 }

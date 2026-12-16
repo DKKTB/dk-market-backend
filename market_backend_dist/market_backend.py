@@ -5,14 +5,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 import data_sources as ds, data_library, pine_sources, pine_intraday, cex_data, crypto_catalog, dex_data, pine_local_libraries
 
-ORIGINS=frozenset(x.strip() for x in os.getenv('DK_ALLOWED_ORIGINS','https://dkc369.space,https://dk.dkc369.space,https://dkc369.netlify.app,http://127.0.0.1:8765,http://localhost:8765').split(',') if x.strip())
+ORIGINS=frozenset(x.strip() for x in os.getenv('DK_ALLOWED_ORIGINS','https://dk.dkc369.space,https://dk.dkc369.workers.dev,http://127.0.0.1:8765,http://localhost:8765').split(',') if x.strip())
 ROUTES={
  '/api/series':({'symbol'},set(),lambda p:ds.series(p['symbol']),300),
  '/api/pine/daily':({'symbol'},set(),lambda p:pine_sources.daily(p['symbol']),300),
  '/api/pine/intraday':({'symbol','frame','start','end'},{'partial'},lambda p:pine_intraday.history(p['symbol'],p['frame'],int(p['start']),int(p['end']),allow_prefix=p.get('partial')=='1'),300),
  '/api/cex/candles':({'symbol','frame'},{'end','recent'},lambda p:cex_data.candles(p['symbol'],p['frame'],p.get('end'),p.get('recent')=='1'),8),
  '/api/cex/catalog':(set(),set(),lambda p:crypto_catalog.refresh(),300),
- '/api/dex/search':({'q'},{'chain','dex'},lambda p:dex_data.search(p['q'],p.get('chain'),p.get('dex')),30),
+ '/api/dex/resolve':({'pool'},{'chain'},lambda p:dex_data.resolve(p['pool'],p.get('chain','solana')),60),
  '/api/dex/quote':({'symbol'},set(),lambda p:dex_data.quote(p['symbol']),15),
  '/api/dex/candles':({'symbol','frame'},{'end'},lambda p:dex_data.candles(p['symbol'],p['frame'],p.get('end')),15),
  '/api/data-library':(set(),set(),lambda p:{'symbols':data_library.inventory()},15),
@@ -22,8 +22,10 @@ ROUTES={
 HEAVY={'/api/series','/api/pine/daily','/api/pine/intraday','/api/cex/catalog'}
 LOCK=threading.Lock(); CACHE=OrderedDict(); CACHE_BYTES=0; FLIGHTS={}; RECENT=deque(); HEAVY_SLOTS=threading.BoundedSemaphore(3)
 MAX_CACHE=16*1024*1024; MAX_ITEM=2*1024*1024
+# Separate bounded wire representation cache; original + compressed bytes count toward limit.
+WIRE_LOCK=threading.Lock(); WIRE_CACHE=OrderedDict(); WIRE_BYTES=0; MAX_WIRE_CACHE=4*1024*1024
 # Reserve capacity for unrelated market data. Only new uncached DEX requests enter these slots.
-DEX_SLOTS={"/api/dex/candles":threading.BoundedSemaphore(2),"/api/dex/search":threading.BoundedSemaphore(1),"/api/dex/quote":threading.BoundedSemaphore(2)}
+DEX_SLOTS={"/api/dex/candles":threading.BoundedSemaphore(2),"/api/dex/resolve":threading.BoundedSemaphore(2),"/api/dex/quote":threading.BoundedSemaphore(2)}
 
 def validate(path,query):
     req,opt,_,_=ROUTES[path]; q=parse_qs(query,keep_blank_values=True,strict_parsing=True,max_num_fields=8)
@@ -41,6 +43,7 @@ def validate(path,query):
         if 'partial' in p and p['partial'] not in ('0','1'):raise ValueError('Invalid partial flag')
         step=pine_intraday.FRAMES.get(p['frame']);a,b=int(p['start']),int(p['end'])
         if not step or p['symbol'] not in pine_intraday.REGISTRY or not 0<=a<b<=int(time.time()*1000) or a%step or b%step or (b-a)//step>pine_intraday.MAX:raise ValueError('Invalid closed intraday range')
+    if path=='/api/dex/resolve':dex_data.pool_input(p['pool'],p.get('chain','solana'))
     if path.startswith('/api/dex/') and 'symbol' in p and not dex_data.identity(p['symbol']):raise ValueError('Invalid DEX symbol')
     if 'path' in p and not pine_local_libraries.KEY.fullmatch(p['path']):raise ValueError('Invalid library path')
     return p
@@ -78,7 +81,12 @@ def execute(path,p):
         except Exception as exc:
             # Avoid leaking paths, credentials, or provider request details.
             logging.warning('Market source failed: %s (%s)',path,type(exc).__name__)
-            status=503;body=encode({'error':'Market source unavailable: '+path.rsplit('/',1)[-1]})
+            status=503;message='Market source unavailable: '+path.rsplit('/',1)[-1]
+            if path=='/api/dex/resolve':
+                message=str(exc) if isinstance(exc,ValueError) and str(exc)=='Pool not found or ambiguous; use the exact pool link' else 'Pool lookup temporarily unavailable; retry shortly'
+            if path=='/api/dex/candles':
+                message='No indexed candles for this pool' if isinstance(exc,ValueError) and str(exc)=='No indexed candles for this pool' else 'DEX candles temporarily unavailable; retry shortly'
+            body=encode({'error':message})
         if len(body)>64*1024*1024:status=503;body=encode({'error':'Response exceeds server capacity; no truncated data returned'})
         with LOCK:
             if len(body)<=MAX_ITEM:
@@ -107,6 +115,24 @@ def accepts_gzip(header):
         values[token.strip()]=q if 0<q<=1 else 0
     return values.get('gzip',values.get('*',0))>0
 
+def gzip_body(body):
+    """Reuse the exact immutable response body; never reuse a different payload or TTL."""
+    global WIRE_BYTES
+    # id avoids repeated hashing of large JSON; retained bytes prevent id reuse.
+    key=id(body)
+    with WIRE_LOCK:
+        hit=WIRE_CACHE.get(key)
+        if hit is not None and hit[0] is body:
+            WIRE_CACHE.move_to_end(key);return hit[1]
+        packed=gzip.compress(body,compresslevel=3,mtime=0)
+        result=packed if len(packed)<len(body)*0.9 else body
+        weight=len(body)+(len(result) if result is not body else 0)
+        if weight<=MAX_WIRE_CACHE:
+            WIRE_CACHE[key]=(body,result,weight);WIRE_BYTES+=weight
+            while WIRE_BYTES>MAX_WIRE_CACHE or len(WIRE_CACHE)>32:
+                _,old=WIRE_CACHE.popitem(last=False);WIRE_BYTES-=old[2]
+        return result
+
 class Handler(BaseHTTPRequestHandler):
     def setup(self):super().setup();self.connection.settimeout(15)
     def log_request(self,code='-',size='-'):pass # no request query or credentials in logs
@@ -115,8 +141,8 @@ class Handler(BaseHTTPRequestHandler):
         # the cached canonical payload or compress errors/health/preflight.
         compressed=False
         if status==200 and 32768<=len(body)<=MAX_ITEM and accepts_gzip(self.headers.get('Accept-Encoding','')):
-            packed=gzip.compress(body,compresslevel=3,mtime=0)
-            if len(packed)<len(body)*0.9:body=packed;compressed=True
+            packed=gzip_body(body)
+            if packed is not body:body=packed;compressed=True
         self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Vary','Origin, Accept-Encoding')
         if compressed:self.send_header('Content-Encoding','gzip')
         origin=self.headers.get('Origin')
@@ -135,7 +161,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(self.path)>2048:return self.respond(414,encode({'error':'Request too long'}))
         u=urlsplit(self.path)
         if u.scheme or u.netloc:return self.respond(400,encode({'error':'Invalid request'}))
-        if u.path=='/healthz':return self.respond(200,encode({'ok':True,'service':'DK Market','version':'28.0','storage':'ephemeral unless persistent disk configured'}))
+        if u.path=='/healthz':return self.respond(200,encode({'ok':True,'service':'DK Market','version':'29.2-rc2','storage':'ephemeral unless persistent disk configured'}))
         if u.path not in ROUTES:return self.respond(404,encode({'error':'Unknown market endpoint'}))
         try:p=validate(u.path,u.query)
         except ValueError:return self.respond(400,encode({'error':'Invalid parameters'}))
