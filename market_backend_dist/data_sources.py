@@ -11,23 +11,38 @@ REGISTRY=json.loads((ROOT/'dist/symbol-registry.json').read_text())
 CACHE={}; LOCK=threading.Lock(); SOURCE_LOCKS={}; TTL=6*3600
 
 def download(url):
-    with LOCK: lock=SOURCE_LOCKS.setdefault(url,threading.Lock())
-    with lock:
-        with LOCK: old=CACHE.get(url)
-        ttl=900 if 'finance.yahoo.com/' in url or '/openInterestHist?' in url else TTL
-        if old and time.monotonic()-old[0]<ttl:return old[1]
-        req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0 (DK personal data client)','Accept':'text/csv,application/json,*/*'})
-        with urllib.request.urlopen(req,timeout=10) as response:
-            data=response.read(15_000_001)
-        if len(data)>15_000_000:raise ValueError('Source response exceeds limit')
-        result=data.decode('utf-8-sig')
-        if result.lstrip().startswith('<'):raise ValueError('Source returned HTML instead of data')
+    # Ref-count the per-URL lock, including waiters. Retire only after the last
+    # caller leaves so dynamically paginated URLs cannot accumulate locks.
+    with LOCK:
+        slot=SOURCE_LOCKS.get(url)
+        if slot is None:slot=SOURCE_LOCKS[url]=[threading.Lock(),0]
+        slot[1]+=1
+    try:
+        with slot[0]:
+            with LOCK: old=CACHE.get(url)
+            ttl=900 if 'finance.yahoo.com/' in url or '/openInterestHist?' in url else TTL
+            day=int(time.time()//86400)
+            # Closed daily Coin Metrics and latest Bitstamp daily snapshots
+            # must not reuse yesterday's HTTP response after UTC rollover.
+            daily=('community-api.coinmetrics.io/v4/timeseries/asset-metrics?' in url or
+                   ('www.bitstamp.net/api/v2/ohlc/' in url and 'step=86400' in url and 'end=' not in url))
+            if old and time.monotonic()-old[0]<ttl and (not daily or old[2]==day):return old[1]
+            req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0 (DK personal data client)','Accept':'text/csv,application/json,*/*'})
+            with urllib.request.urlopen(req,timeout=10) as response:
+                data=response.read(15_000_001)
+            if len(data)>15_000_000:raise ValueError('Source response exceeds limit')
+            result=data.decode('utf-8-sig')
+            if result.lstrip().startswith('<'):raise ValueError('Source returned HTML instead of data')
+            with LOCK:
+                CACHE[url]=(time.monotonic(),result,day)
+                budget=int(os.getenv('DK_SOURCE_CACHE_BYTES','0'))
+                while len(CACHE)>32 or (budget>0 and sum(sys.getsizeof(v[1]) for v in CACHE.values())>budget):
+                    del CACHE[min(CACHE,key=lambda k:CACHE[k][0])]
+            return result
+    finally:
         with LOCK:
-            CACHE[url]=(time.monotonic(),result)
-            budget=int(os.getenv('DK_SOURCE_CACHE_BYTES','0'))
-            while len(CACHE)>32 or (budget>0 and sum(sys.getsizeof(v[1]) for v in CACHE.values())>budget):
-                del CACHE[min(CACHE,key=lambda k:CACHE[k][0])]
-        return result
+            slot[1]-=1
+            if not slot[1]:SOURCE_LOCKS.pop(url,None)
 
 def number(x):
     try:
@@ -199,7 +214,10 @@ def uncached_series(symbol):
         rows=market_history.vietnam_rows(code) if p.startswith('Vnstock') else market_history.yahoo_rows(code,download)
         if p.startswith('Vnstock'):p='Vnstock / '+os.getenv('DK_VNSTOCK_SOURCE','').strip().lower()
         return {'symbol':symbol,'provider':p,'frequency':'1d','kind':'ohlc','rows':rows[-30000:]}
-    if p=='Binance Futures':points=market_expansion.futures(code,meta['metric'],download)
+    dependency_stale=False
+    if p=='DK calculated':
+        points,dependency_stale=ow.calculate_cached(code,series)
+    elif p=='Binance Futures':points=market_expansion.futures(code,meta['metric'],download)
     elif p=='DK ratio':points=market_expansion.ratio(code,download)
     elif p in ('Market cap estimate','BGeometrics'):
         points,p=market_estimate(symbol)
@@ -243,7 +261,7 @@ def uncached_series(symbol):
         points=[(t,v) for t,v in points if t%86400000==0 and t<cutoff and math.isfinite(v)]
     if not points:raise ValueError('Source has no observations for '+symbol+'; data not substituted')
     # Real observation timestamps only, never forward fill missing dates.
-    return {'symbol':symbol,'provider':p,'frequency':meta['frequency'],'kind':'scalar','points':points[-30000:]}
+    return {'symbol':symbol,'provider':p,'frequency':meta['frequency'],'kind':'scalar','points':points[-30000:],**({'dependencyStale':True} if dependency_stale else {})}
 
 # Persistent per-symbol cache. Cache only successful real source responses; stale fallback is marked.
 SERIES_CACHE=ROOT/'data_cache'; SERIES_LOCKS={}; FAILURES={}; SERIES_TTL=3600
@@ -268,7 +286,7 @@ def series(symbol):
             if REGISTRY[symbol]['category']=='On-chain':days=3
             if symbol=='GDP':days=180
             if REGISTRY[symbol]['provider'] in ('Binance Futures','DK ratio','CoinGecko snapshots'):days=3
-            return {**payload,'lastObservation':t,'stale':bool(stale or t<time.time()*1000-days*86400000),'warning':error or ('Latest observation is old' if t<time.time()*1000-days*86400000 else None)}
+            return {**payload,'lastObservation':t,'stale':bool(stale or payload.get('dependencyStale') or t<time.time()*1000-days*86400000),'warning':error or ('A source dependency is stale' if payload.get('dependencyStale') else None) or ('Latest observation is old' if t<time.time()*1000-days*86400000 else None)}
         if old:
             try:
                 rows=old['points' if old['kind']=='scalar' else 'rows']
@@ -277,14 +295,18 @@ def series(symbol):
                     if not isinstance(last,(int,float)) or not math.isfinite(last):raise ValueError('Invalid cached observation')
             except (TypeError,KeyError,IndexError,ValueError):old=None
         ttl=86400 if REGISTRY[symbol]['provider']=='BGeometrics free' else SERIES_TTL
-        if old and time.time()-old.get('fetchedAt',0)<ttl:return annotate(old)
+        now=time.time()
+        # Quota-limited BGeometrics retains its 24-hour policy; other on-chain
+        # series must revalidate on first use of a new UTC day.
+        daily=REGISTRY[symbol]['category']=='On-chain' and REGISTRY[symbol]['provider']!='BGeometrics free'
+        if old and 0<=now-old.get('fetchedAt',0)<ttl and (not daily or int(now//86400)==int(old['fetchedAt']//86400)):return annotate(old)
         fail=FAILURES.get(symbol)
         if fail and time.monotonic()-fail[0]<60:
             if old:return annotate(old,True,fail[1])
             raise ValueError(fail[1])
         try:
             fresh=uncached_series(symbol)
-            if old and old.get('provider')==fresh['provider'] and fresh['kind']=='scalar' and (REGISTRY[symbol]['category']=='On-chain' or REGISTRY[symbol]['provider'] in ('Binance Futures','DK ratio')):
+            if old and old.get('provider')==fresh['provider'] and fresh['kind']=='scalar' and REGISTRY[symbol]['provider']!='DK calculated' and (REGISTRY[symbol]['category']=='On-chain' or REGISTRY[symbol]['provider'] in ('Binance Futures','DK ratio')):
                 fresh['points']=ow.merge_points(old['points'],fresh['points'])[-30000:]
             fresh['fetchedAt']=time.time();FAILURES.pop(symbol,None)
             # Cache persistence failure is not a market-data fetch failure.

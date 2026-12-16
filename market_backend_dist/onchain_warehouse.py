@@ -119,3 +119,46 @@ def archive_csv(asset,download):
         except Exception:
             if old:return old
             raise
+
+# 27.5: derived from existing daily series, never mix dates or fill gaps.
+# Definitions intentionally distinct from legacy provider-specific indicators.
+CALCULATED = {
+    'BTC_UNREALIZED_NET_USD': ('BTC_MARKETCAP','BTC_MARKETCAPREAL'),
+    'BTC_NUPL_PCT': ('BTC_NUPL',),
+    'BTC_REALIZEDCAP_PCT': ('BTC_MARKETCAPREAL','BTC_MARKETCAP'),
+    'BTC_PRICE_REALIZED_PREMIUM_PCT': ('BTC_PRICE','BTC_REALIZEDPRICE'),
+    'BTC_AVG_FEE_USD': ('BTC_FEES_USD','BTC_TXCOUNT'),
+    'BTC_TX_PER_BLOCK': ('BTC_TXCOUNT','BTC_BLOCKCOUNT'),
+    'BTC_ISSUANCE_PER_BLOCK': ('BTC_ISSUANCE','BTC_BLOCKCOUNT'),
+    'BTC_ISSUANCE_FEE_RATIO': ('BTC_ISSUANCE_USD','BTC_FEES_USD'),
+}
+
+def calculate_cached(code, fetch):
+    inputs = [fetch(symbol) for symbol in CALCULATED[code]]
+    # Strict intersection: no interpolation or use of future observations.
+    series = []
+    cutoff = int(time.time()*1000)//D*D
+    for payload in inputs:
+        if payload.get('kind') != 'scalar' or payload.get('frequency') != '1d':
+            raise ValueError('Expected daily scalar dependency')
+        points = {}
+        for t,v in payload['points']:
+            if not isinstance(t,(int,float)) or not math.isfinite(t) or t%D or t>=cutoff or not isinstance(v,(int,float)) or not math.isfinite(v):
+                continue
+            if t in points and points[t]!=v: raise ValueError('Conflicting daily dependency observations')
+            points[t]=v
+        series.append(points)
+    dates = set(series[0]).intersection(*(set(x) for x in series[1:]))
+    out=[]
+    for t in sorted(dates):
+        a=series[0][t]; b=series[1][t] if len(series)>1 else None
+        if code=='BTC_NUPL_PCT': v=a*100
+        elif a<0 or b is None or b<=0: continue
+        elif code=='BTC_UNREALIZED_NET_USD': v=a-b
+        elif code=='BTC_REALIZEDCAP_PCT': v=100*a/b
+        elif code=='BTC_PRICE_REALIZED_PREMIUM_PCT': v=100*(a/b-1)
+        else: v=a/b
+        if math.isfinite(v):out.append((t,v))
+    if not out:raise ValueError('No overlapping closed daily observations for '+code)
+    stale=any(x.get('stale') for x in inputs)
+    return out, stale

@@ -1,11 +1,11 @@
 """Read-only public market API. Never serves the Local DK directory or user data."""
-import os, json, time, re, threading, logging
+import os, json, time, re, threading, logging, gzip
 from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 import data_sources as ds, data_library, pine_sources, pine_intraday, cex_data, crypto_catalog, dex_data, pine_local_libraries
 
-ORIGINS=frozenset(os.getenv('DK_ALLOWED_ORIGINS','https://dkc369.space,https://dkc369.netlify.app,http://127.0.0.1:8765,http://localhost:8765').split(','))
+ORIGINS=frozenset(x.strip() for x in os.getenv('DK_ALLOWED_ORIGINS','https://dkc369.space,https://dk.dkc369.space,https://dkc369.netlify.app,http://127.0.0.1:8765,http://localhost:8765').split(',') if x.strip())
 ROUTES={
  '/api/series':({'symbol'},set(),lambda p:ds.series(p['symbol']),300),
  '/api/pine/daily':({'symbol'},set(),lambda p:pine_sources.daily(p['symbol']),300),
@@ -94,11 +94,31 @@ def execute(path,p):
         if acquired:HEAVY_SLOTS.release()
         if dex_acquired:dex_slot.release()
 
+def accepts_gzip(header):
+    # Explicit gzip;q=0 overrides wildcard. Invalid quality is not acceptance.
+    values={}
+    for item in header.lower().split(','):
+        token,*params=item.strip().split(';');q=1.0
+        for param in params:
+            key,sep,value=param.strip().partition('=')
+            if key=='q' and sep:
+                try:q=float(value)
+                except ValueError:q=0
+        values[token.strip()]=q if 0<q<=1 else 0
+    return values.get('gzip',values.get('*',0))>0
+
 class Handler(BaseHTTPRequestHandler):
     def setup(self):super().setup();self.connection.settimeout(15)
     def log_request(self,code='-',size='-'):pass # no request query or credentials in logs
     def respond(self,status,body=b''):
-        self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Vary','Origin')
+        # Negotiate compression only for bounded, sizable JSON; never change
+        # the cached canonical payload or compress errors/health/preflight.
+        compressed=False
+        if status==200 and 32768<=len(body)<=MAX_ITEM and accepts_gzip(self.headers.get('Accept-Encoding','')):
+            packed=gzip.compress(body,compresslevel=3,mtime=0)
+            if len(packed)<len(body)*0.9:body=packed;compressed=True
+        self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Vary','Origin, Accept-Encoding')
+        if compressed:self.send_header('Content-Encoding','gzip')
         origin=self.headers.get('Origin')
         if origin in ORIGINS:self.send_header('Access-Control-Allow-Origin',origin)
         if status in (429,503):self.send_header('Retry-After','5')
@@ -115,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(self.path)>2048:return self.respond(414,encode({'error':'Request too long'}))
         u=urlsplit(self.path)
         if u.scheme or u.netloc:return self.respond(400,encode({'error':'Invalid request'}))
-        if u.path=='/healthz':return self.respond(200,encode({'ok':True,'service':'DK Market','version':'27.0.0','storage':'ephemeral unless persistent disk configured'}))
+        if u.path=='/healthz':return self.respond(200,encode({'ok':True,'service':'DK Market','version':'28.0','storage':'ephemeral unless persistent disk configured'}))
         if u.path not in ROUTES:return self.respond(404,encode({'error':'Unknown market endpoint'}))
         try:p=validate(u.path,u.query)
         except ValueError:return self.respond(400,encode({'error':'Invalid parameters'}))
