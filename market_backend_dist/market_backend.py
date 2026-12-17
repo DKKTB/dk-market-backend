@@ -9,7 +9,7 @@ ORIGINS=frozenset(x.strip() for x in os.getenv('DK_ALLOWED_ORIGINS','https://dk.
 ROUTES={
  '/api/series':({'symbol'},set(),lambda p:ds.series(p['symbol']),300),
  '/api/pine/daily':({'symbol'},set(),lambda p:pine_sources.daily(p['symbol']),300),
- '/api/pine/intraday':({'symbol','frame','start','end'},{'partial'},lambda p:pine_intraday.history(p['symbol'],p['frame'],int(p['start']),int(p['end']),allow_prefix=p.get('partial')=='1'),300),
+ '/api/pine/intraday':({'symbol','frame','start','end'},{'partial','format','sparse'},lambda p:pine_intraday.history(p['symbol'],p['frame'],int(p['start']),int(p['end']),allow_prefix=p.get('partial')=='1',compact=p.get('format')=='compact',allow_sparse=p.get('sparse')=='1'),300),
  '/api/cex/candles':({'symbol','frame'},{'end','recent'},lambda p:cex_data.candles(p['symbol'],p['frame'],p.get('end'),p.get('recent')=='1'),8),
  '/api/cex/catalog':(set(),set(),lambda p:crypto_catalog.refresh(),300),
  '/api/dex/resolve':({'pool'},{'chain'},lambda p:dex_data.resolve(p['pool'],p.get('chain','solana')),60),
@@ -41,8 +41,10 @@ def validate(path,query):
     if path=='/api/pine/daily' and p['symbol'] not in pine_sources.ROUTES:raise ValueError('Unknown daily symbol')
     if path=='/api/pine/intraday':
         if 'partial' in p and p['partial'] not in ('0','1'):raise ValueError('Invalid partial flag')
+        if 'sparse' in p and (p['sparse']!='1' or p.get('partial')!='1'):raise ValueError('Sparse mode requires partial=1')
+        if 'format' in p and p['format']!='compact':raise ValueError('Invalid intrabar format')
         step=pine_intraday.FRAMES.get(p['frame']);a,b=int(p['start']),int(p['end'])
-        if not step or p['symbol'] not in pine_intraday.REGISTRY or not 0<=a<b<=int(time.time()*1000) or a%step or b%step or (b-a)//step>pine_intraday.MAX:raise ValueError('Invalid closed intraday range')
+        if not step or pine_intraday.metadata(p['symbol']).get('kind') not in ('spot','perp','bitstamp','public_cex','coinbase','okx') or not 0<=a<b<=int(time.time()*1000) or a%step or b%step or (b-a)//step>pine_intraday.MAX:raise ValueError('Invalid closed intraday range')
     if path=='/api/dex/resolve':dex_data.pool_input(p['pool'],p.get('chain','solana'))
     if path.startswith('/api/dex/') and 'symbol' in p and not dex_data.identity(p['symbol']):raise ValueError('Invalid DEX symbol')
     if 'path' in p and not pine_local_libraries.KEY.fullmatch(p['path']):raise ValueError('Invalid library path')
@@ -86,11 +88,12 @@ def execute(path,p):
                 message=str(exc) if isinstance(exc,ValueError) and str(exc)=='Pool not found or ambiguous; use the exact pool link' else 'Pool lookup temporarily unavailable; retry shortly'
             if path=='/api/dex/candles':
                 message='No indexed candles for this pool' if isinstance(exc,ValueError) and str(exc)=='No indexed candles for this pool' else 'DEX candles temporarily unavailable; retry shortly'
-            body=encode({'error':message})
+            body=encode(pine_intraday.error_payload(exc) if path=='/api/pine/intraday' else {'error':message})
         if len(body)>64*1024*1024:status=503;body=encode({'error':'Response exceeds server capacity; no truncated data returned'})
         with LOCK:
             if len(body)<=MAX_ITEM:
                 ttl=ROUTES[path][3] if status==200 else 5
+                if path=='/api/pine/intraday' and p.get('sparse')=='1':ttl=min(ttl,120)
                 if path in ('/api/pine/daily','/api/series'):ttl=min(ttl,86400-time.time()%86400)
                 CACHE[key]=(time.monotonic()+ttl,status,body);CACHE_BYTES+=len(body)
                 while len(CACHE)>128 or CACHE_BYTES>MAX_CACHE:
