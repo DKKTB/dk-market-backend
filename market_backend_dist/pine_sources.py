@@ -79,7 +79,7 @@ def page(symbol,end):
 @lru_cache(maxsize=2)
 def bitstamp_history(cutoff):
     end=cutoff-1; allrows={}
-    for _ in range(7):
+    for _ in range(max(64,int((cutoff-1230940800000)/D/100)+8)):
         # Fetch the latest page without historical bounds; older pages use bounded UTC windows.
         params=dict(step=86400,limit=1000,exclude_current_candle='true')
         if allrows:params.update(start=max(0,(end//D-999)*86400),end=end//1000)
@@ -93,10 +93,11 @@ def bitstamp_history(cutoff):
             break
         for r in part:allrows.setdefault(r['t'],r)
         newend=min(r['t'] for r in part)-1
-        if newend>=end or len(allrows)>=6000:break
+        if newend>=end:raise ValueError('Bitstamp pagination made no progress')
         end=newend
-        if len(part)<999:break
-    rows=validate(list(allrows.values()),cutoff)[-6000:]
+        if end<1230940800000:break
+    else:raise ValueError('Bitstamp history pagination safety limit reached')
+    rows=validate(list(allrows.values()),cutoff)
     if rows[-1]['t']+D!=cutoff:raise ValueError('Bitstamp missing latest closed day')
     if any(b['t']-a['t']!=D for a,b in zip(rows,rows[1:])):raise ValueError('Bitstamp daily history has a gap; no synthetic filling')
     return rows
@@ -116,7 +117,7 @@ def binance_history(cutoff):
     return checked_price_history(list(rows.values()),cutoff)
 
 def checked_price_history(rows,cutoff):
-    rows=validate(rows,cutoff)[-6000:]
+    rows=validate(rows,cutoff)
     if rows[-1]['t']+D!=cutoff or any(b['t']-a['t']!=D for a,b in zip(rows,rows[1:])):raise ValueError('Missing or gapped daily price history')
     return rows
 
@@ -236,13 +237,13 @@ def _daily(symbol):
             if newend>=end or len(allrows)>=6000:break
             end=newend
         rows=validate(list(allrows.values()),cutoff)
-    rows=rows[-6000:]
+    if symbol not in ('BTCUSD','BNC:BLX','INDEX:BTCUSD'):rows=rows[-6000:]
     return {'symbol':symbol,'source':source,'rows':rows,'stale':rows[-1]['t']+D<cutoff,'first':rows[0]['t'],'last':rows[-1]['t'],'csv':path.is_file() and symbol!='BTCUSD','scalar':symbol=='GLASSNODE:BTC_DIFFICULTY'}
 
 
 # Store validated, closed daily series across sessions. Cache identity includes provider schema,
 # UTC cutoff and override file signature. No stale data presented as fresh.
-_CACHE_DIR=Path(__file__).resolve().parent/'data_cache'/'pine_daily_v124'
+_CACHE_DIR=Path(__file__).resolve().parent/'data_cache'/'pine_daily_v125'
 _locks={}
 _lock_guard=threading.Lock()
 def daily_cached(symbol):
@@ -259,19 +260,33 @@ def daily_cached(symbol):
             if saved['cutoff']==cutoff and saved['signature']==signature and saved['payload']['symbol']==symbol and not saved['payload']['stale']:
                 rows=validate(saved['payload']['rows'],cutoff)
                 if symbol in ('BTCUSD','BTCUSDT'):checked_price_history(rows,cutoff)
-                if rows[-1]['t']+D==cutoff:return saved['payload']
+                if rows[-1]['t']+D==cutoff and (symbol!='BTCUSD' or isinstance(saved.get('fullFetchedAt'),(int,float)) and 0<=cutoff-saved['fullFetchedAt']<7*D):return saved['payload']
         except (OSError,ValueError,KeyError,TypeError,IndexError):pass
         payload=None
-        if symbol in ('BTCUSD','BTCUSDT') and saved and signature is None:
+        full_at=saved.get('fullFetchedAt',0) if isinstance(saved,dict) else 0
+        full_recent=symbol!='BTCUSD' or isinstance(full_at,(int,float)) and 0<=cutoff-full_at<7*D
+        if symbol in ('BTCUSD','BTCUSDT') and saved and signature is None and full_recent:
             try:
                 if saved['signature'] is None and saved['payload']['symbol']==symbol and not saved['payload']['csv']:
                     payload=incremental_price_history(symbol,saved,cutoff)
             except (OSError,ValueError,KeyError,TypeError,IndexError):pass
-        if payload is None:payload=_daily(symbol)
+        if payload is None:
+            try:
+                payload=_daily(symbol)
+                full_at=cutoff
+            except Exception:
+                if symbol=='BTCUSD' and isinstance(saved,dict):
+                    try:
+                        old=saved['payload']
+                        if old['symbol']!='BTCUSD' or old.get('csv'):raise ValueError('Wrong cache identity')
+                        rows=checked_price_history(old['rows'],saved['cutoff'])
+                        return dict(old,rows=rows,first=rows[0]['t'],last=rows[-1]['t'],stale=True,cacheWarning='Full history refresh unavailable; cached coverage only')
+                    except (KeyError,TypeError,ValueError,IndexError):pass
+                raise
         if not payload['stale']:
             try:
                 _CACHE_DIR.mkdir(parents=True,exist_ok=True)
-                tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(dict(cutoff=cutoff,signature=signature,payload=payload),allow_nan=False,separators=(',',':')),encoding='utf-8');os.replace(tmp,path)
+                tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(dict(cutoff=cutoff,signature=signature,payload=payload,fullFetchedAt=full_at),allow_nan=False,separators=(',',':')),encoding='utf-8');os.replace(tmp,path)
             except OSError:pass # failure to persist must not break execution
         return payload
 
@@ -283,3 +298,21 @@ def daily(symbol):
         if symbol in ('BNC:BLX','INDEX:BTCUSD') and not (ROOT/(ROUTES[symbol][0]+'.csv')).is_file():
             raise ValueError(symbol+': Bitstamp proxy unavailable: '+str(err)) from err
         raise ValueError(symbol+': '+str(err)) from err
+
+
+def bce_volume():
+    """Fixed upstream only. Supply closed UTC days to BCE without a cross-origin browser fetch."""
+    source = get('https://api.blockchain.info/charts/estimated-transaction-volume-usd',
+                 {'timespan': 'all', 'sampled': 'false', 'format': 'json'})
+    today = int(time.time() // 86400) * 86400
+    points = {}
+    for row in source.get('values', []):
+        if not isinstance(row, dict):
+            continue
+        x, y = row.get('x'), row.get('y')
+        if (type(x) is int and 1230940800 <= x < today and x % 86400 == 0
+                and type(y) in (int, float) and math.isfinite(y) and y >= 0):
+            points[x] = y
+    if not points:
+        raise ValueError('Volume unavailable')
+    return {'values': [{'x': x, 'y': points[x]} for x in sorted(points)]}

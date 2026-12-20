@@ -7,6 +7,7 @@ import data_sources as ds, data_library, pine_sources, pine_intraday, cex_data, 
 
 ORIGINS=frozenset(x.strip() for x in os.getenv('DK_ALLOWED_ORIGINS','https://dk.dkc369.space,https://dk.dkc369.workers.dev,http://127.0.0.1:8765,http://localhost:8765').split(',') if x.strip())
 ROUTES={
+ '/api/bce/volume':(set(),set(),lambda p:pine_sources.bce_volume(),3600),
  '/api/series':({'symbol'},set(),lambda p:ds.series(p['symbol']),300),
  '/api/pine/daily':({'symbol'},set(),lambda p:pine_sources.daily(p['symbol']),300),
  '/api/pine/intraday':({'symbol','frame','start','end'},{'partial','format','sparse'},lambda p:pine_intraday.history(p['symbol'],p['frame'],int(p['start']),int(p['end']),allow_prefix=p.get('partial')=='1',compact=p.get('format')=='compact',allow_sparse=p.get('sparse')=='1'),300),
@@ -19,7 +20,7 @@ ROUTES={
  '/api/pine/library':({'path'},set(),lambda p:pine_local_libraries.source(p['path']),60),
 }
 # Public library endpoint is only for explicitly packaged public files; no personal storage is deployed.
-HEAVY={'/api/series','/api/pine/daily','/api/pine/intraday','/api/cex/catalog'}
+HEAVY={'/api/bce/volume','/api/series','/api/pine/daily','/api/pine/intraday','/api/cex/catalog'}
 LOCK=threading.Lock(); CACHE=OrderedDict(); CACHE_BYTES=0; FLIGHTS={}; RECENT=deque(); HEAVY_SLOTS=threading.BoundedSemaphore(3)
 MAX_CACHE=16*1024*1024; MAX_ITEM=2*1024*1024
 # Separate bounded wire representation cache; original + compressed bytes count toward limit.
